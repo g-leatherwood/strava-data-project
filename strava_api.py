@@ -196,7 +196,8 @@ def get_access_token():
         logging.error("No valid refresh token found! Reauthorize your app.")
         sys.exit(1)
 
-    response = requests.post(
+    response = request_with_retry(
+        "POST",
         "https://www.strava.com/oauth/token",
         data={
             "client_id": CLIENT_ID,
@@ -205,6 +206,12 @@ def get_access_token():
             "grant_type": "refresh_token",
         },
     )
+
+    if not is_json(response):
+        logging.error(
+            f"Error fetching access token: {response.status_code} {response.text}"
+        )
+        sys.exit(1)
 
     token_data = response.json()
     if "access_token" in token_data:
@@ -220,20 +227,34 @@ def get_access_token():
         sys.exit(1)
 
 
-# GET with retries for Strava's server errors and network failures. A 429
-# isn't retried: rate limits reset on a 15-minute window, so retrying soon
+# Whether the body is valid JSON. Strava's API normally always sends JSON, but
+# when it has problems it can send an HTML page instead.
+def is_json(response):
+    try:
+        response.json()
+    except ValueError:
+        return False
+    return True
+
+
+# Request with retries for Strava's server errors, network failures and any
+# response that isn't JSON, whatever its status. Other errors sent as JSON,
+# such as a rejected token, aren't retried because they'd fail again. A 429
+# isn't retried either: rate limits reset on a 15-minute window, so retrying soon
 # only spends more of the quota. Returns the last response once retries run
 # out, so the caller still sees the final status.
-def get_with_retry(url, attempts=4, **kwargs):
+def request_with_retry(method, url, attempts=4, **kwargs):
     for attempt in range(1, attempts + 1):
         try:
-            response = requests.get(url, timeout=30, **kwargs)
+            response = requests.request(method, url, timeout=30, **kwargs)
         except requests.RequestException as e:
             if attempt == attempts:
                 raise
             problem = repr(e)
         else:
-            if response.status_code < 500 or attempt == attempts:
+            status = response.status_code
+            ok_to_return = status == 429 or (status < 500 and is_json(response))
+            if ok_to_return or attempt == attempts:
                 return response
             problem = f"{response.status_code} {response.text}"
         delay = 5 * 2 ** (attempt - 1)
@@ -254,14 +275,15 @@ def fetch_strava_activities(access_token):
     page = 1
 
     while True:
-        response = get_with_retry(
+        response = request_with_retry(
+            "GET",
             f"{API_URL}/athlete/activities",
             headers=headers,
             params={"per_page": 200, "page": page},
         )
         # Raise rather than break: storing the pages fetched so far would
         # delete every activity on the pages that were missed.
-        if response.status_code != 200:
+        if response.status_code != 200 or not is_json(response):
             raise RuntimeError(
                 f"Error fetching activities (page {page}): "
                 f"{response.status_code} {response.text}"
@@ -296,8 +318,10 @@ def fetch_gear(access_token, gear_ids):
     headers = {"Authorization": f"Bearer {access_token}"}
     gear = []
     for gear_id in gear_ids:
-        response = get_with_retry(f"{API_URL}/gear/{gear_id}", headers=headers)
-        if response.status_code == 200:
+        response = request_with_retry(
+            "GET", f"{API_URL}/gear/{gear_id}", headers=headers
+        )
+        if response.status_code == 200 and is_json(response):
             gear.append(response.json())
             continue
         logging.warning(
